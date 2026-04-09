@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Urban Traffic Intelligence & Digital Twin</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <!-- Babel for inline JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Mapbox / Leaflet (We use Leaflet for simpler unauthenticated map) -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+    <!-- Tailwind Config for Premium Dark Aesthetic -->
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        primary: '#0ea5e9', // Sky 500
+                        secondary: '#3b82f6', // Blue 500
+                        darkbg: '#0f172a', // Slate 900
+                        glass: 'rgba(30, 41, 59, 0.7)',
+                    },
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    }
+                }
+            }
+        }
+    </script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #0f172a; color: #f8fafc; }
+        .glass-panel {
+            background: rgba(30, 41, 59, 0.7);
+            backdrop-filter: blur(12px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 1rem;
+        }
+        #map { height: 100%; width: 100%; border-radius: 1rem; z-index: 10;}
+        
+        /* Pulse Animation for Critical Nodes */
+        @keyframes pulse-red {
+            0% { transform: scale(1); opacity: 1; box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+            70% { transform: scale(1.2); opacity: 0.8; box-shadow: 0 0 0 10px rgba(239, 68, 68, 0); }
+            100% { transform: scale(1); opacity: 1; box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+        }
+        .critical-node {
+            background-color: #ef4444; border-radius: 50%;
+            animation: pulse-red 1.5s infinite;
+        }
+        .high-node { background-color: #f97316; border-radius: 50%; border: 2px solid white; }
+        .medium-node { background-color: #eab308; border-radius: 50%; border: 2px solid white; }
+        .low-node { background-color: #22c55e; border-radius: 50%; border: 2px solid white; }
+        
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.3); }
+    </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex bg-darkbg">
+
+    <div id="root" class="w-full h-full"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        const API_BASE = "http://localhost:8000";
+
+        function App() {
+            const [trafficData, setTrafficData] = useState([]);
+            const [suggestions, setSuggestions] = useState([]);
+            const [simResult, setSimResult] = useState(null);
+            const [trainingStatus, setTrainingStatus] = useState("Idle");
+            
+            const mapRef = useRef(null);
+            const markersRef = useRef({});
+
+            // Initialize Map
+            useEffect(() => {
+                const map = L.map('map').setView([40.7128, -74.0060], 15);
+                L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+                    attribution: '&copy; OpenStreetMap contributors'
+                }).addTo(map);
+                mapRef.current = map;
+                
+                fetchData();
+                fetchSuggestions();
+                const interval = setInterval(fetchData, 3000); // Polling every 3s
+                return () => clearInterval(interval);
+            }, []);
+
+            // Handle map markers
+            useEffect(() => {
+                if (!mapRef.current) return;
+                const map = mapRef.current;
+                
+                trafficData.forEach(node => {
+                    const iconClass = `${node.density}-node`;
+                    const htmlIcon = `<div class="w-6 h-6 ${iconClass}"></div>`;
+                    
+                    if (markersRef.current[node.id]) {
+                        // Update existing
+                        markersRef.current[node.id].setIcon(L.divIcon({ html: htmlIcon, className: '' }));
+                    } else {
+                        // Create new
+                        const marker = L.marker([node.lat, node.lng], {
+                            icon: L.divIcon({ html: htmlIcon, className: '' })
+                        }).addTo(map);
+                        marker.bindPopup(`<b>Node ${node.id}</b><br>Density: ${node.density}<br>Signal: ${node.signal_time}s`);
+                        markersRef.current[node.id] = marker;
+                    }
+                });
+            }, [trafficData]);
+
+
+            const fetchData = async () => {
+                try {
+                    const res = await fetch(`${API_BASE}/traffic-data`);
+                    const json = await res.json();
+                    setTrafficData(json.data);
+                } catch (err) {
+                    console.error("API not reachable currently.");
+                }
+            };
+
+            const fetchSuggestions = async () => {
+                try {
+                    const res = await fetch(`${API_BASE}/optimize`);
+                    const json = await res.json();
+                    setSuggestions(json.suggestions);
+                } catch (err) {}
+            };
+
+            const runSimulation = async (action, target_id) => {
+                try {
+                    const res = await fetch(`${API_BASE}/simulate`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ action, target_id })
+                    });
+                    const json = await res.json();
+                    setSimResult(json);
+                } catch(err) {}
+            };
+
+            const trainRL = async () => {
+                try {
+                    setTrainingStatus("Starting...");
+                    const res = await fetch(`${API_BASE}/rl-train`, { method: 'POST' });
+                    const json = await res.json();
+                    setTrainingStatus(json.message);
+                    setTimeout(() => setTrainingStatus("Idle"), 5000);
+                } catch(err) {}
+            };
+
+            return (
+                <div class="h-full w-full flex p-4 gap-4">
+                    {/* Sidebar */}
+                    <div class="w-1/4 h-full flex flex-col gap-4">
+                        <div class="glass-panel p-6 flex-shrink-0">
+                            <h1 class="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-primary to-secondary">
+                                UrbanIntel
+                            </h1>
+                            <p class="text-sm text-slate-400 mt-1">AI Digital Twin Platform</p>
+                        </div>
+                        
+                        <div class="glass-panel p-5 flex-1 overflow-y-auto">
+                            <h2 class="text-lg font-semibold mb-4 text-white flex items-center">
+                                <svg class="w-5 h-5 mr-2 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                                AI Optimization Engine
+                            </h2>
+                            <div class="space-y-3">
+                                {suggestions.length > 0 ? suggestions.map((s, idx) => (
+                                    <div key={idx} class="bg-indigo-900/40 border border-indigo-500/30 p-3 rounded-lg text-sm text-indigo-100 hover:bg-indigo-900/60 transition cursor-pointer">
+                                        {s}
+                                    </div>
+                                )) : <div class="text-sm text-slate-400">Loading AI insights...</div>}
+                            </div>
+                            <button onClick={fetchSuggestions} class="mt-4 w-full py-2 bg-slate-800 hover:bg-slate-700 rounded-lg text-sm font-medium transition border border-slate-600">
+                                Refresh Insights
+                            </button>
+                        </div>
+
+                        <div class="glass-panel p-5 flex-shrink-0">
+                            <h2 class="text-lg font-semibold mb-3 text-white">RL Training Agent</h2>
+                            <p class="text-xs text-slate-400 mb-3">Status: <span class="text-primary font-bold">{trainingStatus}</span></p>
+                            <button onClick={trainRL} class="w-full py-2 bg-gradient-to-r from-primary to-secondary hover:opacity-90 rounded-lg text-sm font-bold text-white transition shadow-lg shadow-primary/30">
+                                Trigger RL Episode
+                            </button>
+                        </div>
+                    </div>
+
+                    {/* Main Area */}
+                    <div class="flex-1 h-full flex flex-col gap-4">
+                        {/* Status Bar */}
+                        <div class="flex gap-4">
+                            <div class="glass-panel flex-1 py-3 px-5 flex justify-between items-center">
+                                <div><span class="text-xs text-slate-400 uppercase tracking-wider">Active Nodes</span><div class="text-2xl font-bold">{trafficData.length}</div></div>
+                                <div><span class="text-xs text-slate-400 uppercase tracking-wider">Avg Speed</span><div class="text-2xl font-bold text-green-400">22 mph</div></div>
+                                <div><span class="text-xs text-slate-400 uppercase tracking-wider">System Status</span><div class="text-2xl font-bold text-primary">Optimal</div></div>
+                            </div>
+                        </div>
+
+                        {/* Map View */}
+                        <div class="glass-panel flex-1 relative overflow-hidden p-1">
+                            <div id="map"></div>
+                            
+                            {/* Legend Overlay */}
+                            <div class="absolute bottom-4 left-4 z-20 glass-panel p-3 text-xs">
+                                <h4 class="font-bold mb-2">Traffic Density</h4>
+                                <div class="flex items-center gap-2 mb-1"><div class="w-3 h-3 bg-red-500 rounded-full"></div> Critical</div>
+                                <div class="flex items-center gap-2 mb-1"><div class="w-3 h-3 bg-orange-500 rounded-full"></div> High</div>
+                                <div class="flex items-center gap-2 mb-1"><div class="w-3 h-3 bg-yellow-500 rounded-full"></div> Medium</div>
+                                <div class="flex items-center gap-2"><div class="w-3 h-3 bg-green-500 rounded-full"></div> Low</div>
+                            </div>
+                        </div>
+
+                        {/* Digital Twin Simulation Panel */}
+                        <div class="glass-panel p-5 h-64 flex gap-6">
+                            <div class="w-1/3">
+                                <h2 class="text-lg font-semibold mb-4 text-white">Digital Twin Editor</h2>
+                                <div class="grid grid-cols-2 gap-2">
+                                    <button onClick={() => runSimulation('block_road', '5th_Ave')} class="bg-red-500/20 hover:bg-red-500/40 border border-red-500/50 p-2 rounded-lg text-sm transition">
+                                        Block 5th Ave
+                                    </button>
+                                    <button onClick={() => runSimulation('optimize_signals', 'All')} class="bg-green-500/20 hover:bg-green-500/40 border border-green-500/50 p-2 rounded-lg text-sm transition">
+                                        Optimize Setup
+                                    </button>
+                                    <button onClick={() => runSimulation('add_road', 'Link_B')} class="bg-blue-500/20 hover:bg-blue-500/40 border border-blue-500/50 p-2 rounded-lg text-sm transition col-span-2">
+                                        Build Smart Bypass
+                                    </button>
+                                </div>
+                            </div>
+                            
+                            <div class="flex-1 bg-slate-900/50 rounded-lg p-4 border border-slate-700">
+                                <h3 class="text-sm font-bold text-slate-300 mb-2">Simulation Results</h3>
+                                {simResult ? (
+                                    <div class="animate-fade-in">
+                                        <p class="text-primary font-medium mb-3">{simResult.message}</p>
+                                        <div class="flex justify-around text-sm">
+                                            <div class="text-center">
+                                                <div class="text-slate-500">Before</div>
+                                                <div class="font-bold text-white mt-1">Con: {simResult.before.congestion_index}</div>
+                                                <div class="text-xs mt-1 text-slate-400">{simResult.before.avg_speed} mph</div>
+                                            </div>
+                                            <div class="flex items-center text-slate-500">→</div>
+                                            <div class="text-center">
+                                                <div class="text-slate-500">After</div>
+                                                <div class={`font-bold mt-1 ${simResult.after.congestion_index < simResult.before.congestion_index ? 'text-green-400' : 'text-red-400'}`}>
+                                                    Con: {simResult.after.congestion_index}
+                                                </div>
+                                                <div class="text-xs mt-1 text-slate-400">{simResult.after.avg_speed} mph</div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div class="h-full flex items-center justify-center text-slate-500 text-sm">
+                                        Run a scenario to see Digital Twin comparison
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
